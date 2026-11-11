@@ -158,8 +158,24 @@ pub fn append_record(dir: &Path, key: &SigningKey, mut rec: ChainRecord) -> Resu
 // ---------------------------------------------------------------- worker ---
 
 enum Job {
-    Baseline,
+    Baseline { files: Vec<PathBuf> },
     Segment { mp4: PathBuf, wav: Option<PathBuf>, ts_start: String },
+}
+
+/// tl_* recordings currently in the dir (snapshot).
+fn list_backlog(dir: &Path) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    if let Ok(rd) = std::fs::read_dir(dir) {
+        for entry in rd.filter_map(|e| e.ok()) {
+            let p = entry.path();
+            let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            if name.starts_with("tl_") && (name.ends_with(".mp4") || name.ends_with(".wav")) {
+                out.push(p);
+            }
+        }
+    }
+    out.sort();
+    out
 }
 
 static TX: std::sync::Mutex<Option<SyncSender<Job>>> = std::sync::Mutex::new(None);
@@ -171,6 +187,9 @@ static WORKER: std::sync::Mutex<Option<std::thread::JoinHandle<()>>> = std::sync
 pub fn start_worker(dir: PathBuf, anchor_repo: Option<String>) -> Result<()> {
     let key = ensure_keypair(&dir)?;
     let chain_id: String = hex::encode(&key.verifying_key().as_bytes()[..4]).to_string();
+    // Snapshot the backlog BEFORE any new recording starts, so the baseline can
+    // never race the first new segment file.
+    let backlog = list_backlog(&dir);
     let (tx, rx) = sync_channel::<Job>(64);
     {
         let mut g = TX.lock().unwrap();
@@ -186,7 +205,7 @@ pub fn start_worker(dir: PathBuf, anchor_repo: Option<String>) -> Result<()> {
             // runs inline: this thread is already off the recording path.
             while let Ok(job) = rx.recv() {
                 let rec = match job {
-                    Job::Baseline => baseline(&dir, &key),
+                    Job::Baseline { files } => baseline(&dir, &key, &files),
                     Job::Segment { mp4, wav, ts_start } => {
                         segment(&dir, &key, &mp4, wav.as_deref(), &ts_start)
                     }
@@ -205,7 +224,7 @@ pub fn start_worker(dir: PathBuf, anchor_repo: Option<String>) -> Result<()> {
     *WORKER.lock().unwrap() = Some(handle);
     // Queue the baseline so pre-existing recordings enter the chain.
     if let Some(tx) = TX.lock().unwrap().as_ref() {
-        let _ = tx.send(Job::Baseline);
+        let _ = tx.send(Job::Baseline { files: backlog });
     }
     Ok(())
 }
@@ -262,16 +281,13 @@ fn segment(dir: &Path, key: &SigningKey, mp4: &Path, wav: Option<&Path>, ts_star
 }
 
 /// One-time record covering all pre-existing recordings (so history made
-/// before the chain existed is still bound into it).
-fn baseline(dir: &Path, key: &SigningKey) -> Result<ChainRecord> {
+/// before the chain existed is still bound into it). The file list is a
+/// snapshot taken before recording started.
+fn baseline(dir: &Path, key: &SigningKey, backlog: &[PathBuf]) -> Result<ChainRecord> {
     let mut files = Vec::new();
-    for entry in std::fs::read_dir(dir)?.filter_map(|e| e.ok()) {
-        let p = entry.path();
-        let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
-        if name.starts_with("tl_") && (name.ends_with(".mp4") || name.ends_with(".wav")) {
-            if let Ok(fe) = hash_file(&p) {
-                files.push(fe);
-            }
+    for p in backlog {
+        if let Ok(fe) = hash_file(p) {
+            files.push(fe);
         }
     }
     if files.is_empty() {
