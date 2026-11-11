@@ -160,6 +160,7 @@ pub fn append_record(dir: &Path, key: &SigningKey, mut rec: ChainRecord) -> Resu
 enum Job {
     Baseline { files: Vec<PathBuf> },
     Segment { mp4: PathBuf, wav: Option<PathBuf>, ts_start: String },
+    Event { kind: String, wall: String, frame: Option<PathBuf> },
 }
 
 /// tl_* recordings currently in the dir (snapshot).
@@ -209,6 +210,7 @@ pub fn start_worker(dir: PathBuf, anchor_repo: Option<String>) -> Result<()> {
                     Job::Segment { mp4, wav, ts_start } => {
                         segment(&dir, &key, &mp4, wav.as_deref(), &ts_start)
                     }
+                    Job::Event { kind, wall, frame } => event(&dir, &key, &kind, &wall, frame.as_deref()),
                 };
                 match rec {
                     Ok(r) => {
@@ -312,7 +314,43 @@ fn baseline(dir: &Path, key: &SigningKey, backlog: &[PathBuf]) -> Result<ChainRe
     Ok(rec)
 }
 
-/// Anchor a record to GitHub: one commit per anchor creates an externally
+/// Bind an event (and its saved frame) into the chain — a tamper-evident
+/// event log: editing or removing event history breaks the chain.
+fn event(dir: &Path, key: &SigningKey, kind: &str, wall: &str, frame: Option<&Path>) -> Result<ChainRecord> {
+    let mut files = Vec::new();
+    if let Some(f) = frame {
+        if let Ok(fe) = hash_file(f) {
+            files.push(fe);
+        }
+    }
+    let rec = ChainRecord {
+        r#type: "event".into(),
+        seq: 0,
+        ts_start: Some(wall.to_string()),
+        ts_end: None,
+        files,
+        prev_head: String::new(),
+        head: String::new(),
+        sig: String::new(),
+    };
+    let rec = append_record(dir, key, rec)?;
+    log!("chain: event record seq {} ({kind})", rec.seq);
+    Ok(rec)
+}
+
+/// Queue an event record (called from capture/audio threads; non-blocking).
+/// `frame` is the already-saved JPEG path under <out>/events/, if any.
+pub fn record_event(kind: &str, wall: &str, frame: Option<&Path>) {
+    if let Some(tx) = TX.lock().unwrap().as_ref() {
+        let _ = tx.try_send(Job::Event {
+            kind: kind.to_string(),
+            wall: wall.to_string(),
+            frame: frame.map(|p| p.to_path_buf()),
+        });
+    }
+}
+
+
 /// timestamped history. Anchor files are namespaced by the first bytes of the
 /// chain's public key so different recording dirs never collide. Best-effort:
 /// failures are logged and the chain continues; the previous anchor still
@@ -393,7 +431,12 @@ pub fn verify(dir: &Path) -> Result<VerifyReport> {
         // 3. files exist and hash correctly (retire records: they are GONE by design)
         if rec.r#type != "retire" {
             for fe in &rec.files {
-                let p = dir.join(&fe.name);
+                // segment files live in the dir root; event frames in events/
+                let p = if dir.join(&fe.name).exists() {
+                    dir.join(&fe.name)
+                } else {
+                    dir.join("events").join(&fe.name)
+                };
                 if !p.exists() {
                     breaks.push(format!("seq {}: file missing: {}", rec.seq, fe.name));
                     continue;

@@ -120,6 +120,10 @@ pub fn run(
         let mut pending: Option<PendingV> = None;
         #[allow(unused_mut)]
         let mut _aac_in: Vec<i16> = Vec::with_capacity(AAC_IN_SAMPLES * 4);
+        #[cfg(feature = "fdk-aac")]
+        let mut _aac_wall: Option<u64> = None;
+        #[cfg(not(feature = "fdk-aac"))]
+        let mut _aac_wall: Option<u64> = None;
         let mut v_done = false;
         let mut a_done = !audio_wanted;
 
@@ -136,6 +140,14 @@ pub fn run(
                             enc = Some(new_encoder(cfg, img.width(), img.height())?);
                         }
                         let e = enc.as_mut().unwrap();
+                        // Adaptive mode can introduce multi-second gaps; force a
+                        // keyframe after one so every post-gap frame decodes
+                        // standalone and seeking stays snappy.
+                        if let Some(prev) = pending.as_ref() {
+                            if wall_ms.saturating_sub(prev.wall_ms) > 1500 {
+                                e.force_intra_frame();
+                            }
+                        }
                         let yuv = openh264::formats::YUVBuffer::from_rgb_source(
                             openh264::formats::RgbSliceU8::new(
                                 img.as_raw(),
@@ -177,7 +189,9 @@ pub fn run(
                             let dur = if cfg.every.is_some() {
                                 tl_vdur
                             } else {
-                                let delta_ms = wall_ms.saturating_sub(prev.wall_ms).clamp(5, 2000);
+                                // real gap to this frame; 65 s bound covers idle
+                                // gaps in adaptive mode without desyncing A/V
+                                let delta_ms = wall_ms.saturating_sub(prev.wall_ms).clamp(5, 65_000);
                                 (delta_ms * VIDEO_TIMESCALE / 1000) as u32
                             };
                             write_video(&mut mux, &mut st, &mut journal, &wpos, prev, dur)?;
@@ -202,8 +216,16 @@ pub fn run(
                             AudioMode::Aac => {
                                 #[cfg(feature = "fdk-aac")]
                                 {
+                                    if _aac_in.is_empty() {
+                                        _aac_wall = Some(_wall_ms);
+                                    }
                                     _aac_in.extend_from_slice(&samples);
                                     while _aac_in.len() >= AAC_IN_SAMPLES {
+                                        // PTS from the wall clock: adaptive mode drops
+                                        // chunks during idle, and wall-derived start
+                                        // times keep the (gapped) audio on the true
+                                        // timeline instead of compressing it.
+                                        let block_wall = _aac_wall.take().unwrap_or(_wall_ms);
                                         let chunk: Vec<i16> = _aac_in.drain(..AAC_IN_SAMPLES).collect();
                                         let mut out = [0u8; 16384];
                                         let info = aac
@@ -234,7 +256,7 @@ pub fn run(
                                             st.a_track = Some(st.next_track_id);
                                         }
                                         let track = st.a_track.unwrap();
-                                        let start = st.a_sample_i * AAC_SAMPLES_PER_FRAME as u64;
+                                        let start = block_wall * AUDIO_TIMESCALE / 1000;
                                         let len = info.output_size as u64;
                                         let off = wpos.load(Ordering::Relaxed);
                                         let sample = Mp4Sample {

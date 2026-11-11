@@ -14,9 +14,38 @@ A native Windows time-lapse / continuous camera + audio recorder written in Rust
 ```
 timelapser --list                              # show cameras + default mic
 timelapser --out D:\recordings --until 06:35   # continuous, hourly files, stop at 06:35
-timelapser --every 5 --until 06:35             # time-lapse: 1 frame / 5 s -> 150x speedup
+timelapser --adaptive --out D:\recordings --until 06:35 \
+           --anchor-repo me/private-repo       # event-adaptive (see below)
+timelapser --every 5 --until 06:35             # fixed time-lapse: 1 frame / 5 s -> 150x
 timelapser --test-source --seg-secs 5 --audio off --until 00:00:20   # pipeline smoke test
+timelapser verify D:\recordings                # evidence-chain check (exit 1 on tamper)
 ```
+
+### Adaptive recording (`--adaptive`, v0.4.0)
+
+One continuous, correctly-timestamped timeline with variable density:
+
+- **Idle**: one frame every `--idle-every` seconds (default 3), no audio
+- **Event** (motion or sound above threshold): immediately back to full frame
+  rate *including `--pre-roll` seconds of lookback* (kept in a ring buffer),
+  plus audio; holds until `--post-roll` seconds after the last event
+- Motion = EMA background subtraction on a downscaled frame (zone/exposure
+  guarded); sound = RMS level vs adaptive noise floor
+- Multi-second idle gaps are honest gaps in the file (VFR + wall-clock PTS);
+  a keyframe is forced after each gap so post-gap frames decode standalone
+- Typical duty cycle (~5% events) shrinks an hour from ~1.2 GB to tens of MB
+
+### Event notifications (v0.4.0)
+
+On each (throttled, per-kind, 60 s) event start:
+
+- The frame is saved under `recordings/events/` and **bound into the hash
+  chain** (`event` records — the event log itself is tamper-evident)
+- With `--anchor-repo`, the frame is committed to the repo and a **GitHub
+  issue is opened** — you get an email/push within seconds, and the evidence
+  is already off-box, so on-prem tampering cannot unsend it
+- With `--notify-webhook URL`, a multipart POST (JSON + JPEG) is sent —
+  Discord-compatible for instant phone push
 
 Notes:
 

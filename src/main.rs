@@ -1,6 +1,8 @@
 mod audio;
 mod capture;
 mod chain;
+mod events;
+mod notify;
 mod overlay;
 mod writer;
 
@@ -46,6 +48,21 @@ pub struct Config {
     pub max_seg_bytes: u64,
     /// Optional "owner/repo" to anchor chain heads to (GitHub commits).
     pub anchor_repo: Option<String>,
+    // ---- adaptive recording (v0.4.0) ----
+    pub adaptive: bool,
+    /// Idle sampling interval in seconds.
+    pub idle_every: f64,
+    /// Seconds of full-rate frames kept before an event (pre-roll).
+    pub pre_roll: f64,
+    /// Seconds to keep full rate after the last event (post-roll).
+    pub post_roll: f64,
+    /// Motion score threshold (fraction of changed pixels), lower = more sensitive.
+    /// 0.005 ≈ 0.5% of the downscaled frame changing (a small distant object).
+    pub motion_sens: f32,
+    /// Sound headroom threshold in dB above the adaptive noise floor.
+    pub sound_sens: f32,
+    /// Optional webhook URL for event notifications (multipart POST with frame).
+    pub notify_webhook: Option<String>,
 }
 
 impl Default for Config {
@@ -63,6 +80,13 @@ impl Default for Config {
             wait_camera: true,
             max_seg_bytes: 2_500_000_000,
             anchor_repo: None,
+            adaptive: false,
+            idle_every: 3.0,
+            pre_roll: 4.0,
+            post_roll: 8.0,
+            motion_sens: 0.005,
+            sound_sens: 12.0,
+            notify_webhook: None,
         }
     }
 }
@@ -111,6 +135,15 @@ USAGE: timelapser [OPTIONS]
   --no-wait                       fail if no camera instead of polling for one
   --max-seg-bytes <N>             rotate segment early above this size (default 2.5 GB)
   --anchor-repo <OWNER/REPO>      anchor chain heads to GitHub as commits
+  --adaptive                      event-adaptive recording: sparse idle, full rate on
+                                  motion/sound (with pre-roll), audio only during events
+  --idle-every <SEC>              idle sampling interval (default 3)
+  --pre-roll <SEC>                full-rate lookback before an event (default 4)
+  --post-roll <SEC>               full-rate hold after last event (default 8)
+  --motion-sens <0.001-0.1>       motion threshold, lower=more sensitive (default 0.005)
+  --sound-sens <DB>               dB above noise floor (default 12)
+  --notify-webhook <URL>          POST event frame + metadata (Discord-compatible)
+                                  (with --anchor-repo, events also open a GitHub issue)
   --test-source                   synthetic frames, no camera (pipeline test)
   --list                          list cameras and exit
 "
@@ -156,6 +189,13 @@ fn parse_args() -> Config {
             "--no-wait" => cfg.wait_camera = false,
             "--max-seg-bytes" => cfg.max_seg_bytes = next!("--max-seg-bytes").parse().unwrap_or_else(|_| usage()),
             "--anchor-repo" => cfg.anchor_repo = Some(next!("--anchor-repo")),
+            "--adaptive" => cfg.adaptive = true,
+            "--idle-every" => cfg.idle_every = next!("--idle-every").parse().unwrap_or_else(|_| usage()),
+            "--pre-roll" => cfg.pre_roll = next!("--pre-roll").parse().unwrap_or_else(|_| usage()),
+            "--post-roll" => cfg.post_roll = next!("--post-roll").parse().unwrap_or_else(|_| usage()),
+            "--motion-sens" => cfg.motion_sens = next!("--motion-sens").parse().unwrap_or_else(|_| usage()),
+            "--sound-sens" => cfg.sound_sens = next!("--sound-sens").parse().unwrap_or_else(|_| usage()),
+            "--notify-webhook" => cfg.notify_webhook = Some(next!("--notify-webhook")),
             "--test-source" => cfg.test_source = true,
             "--list" => list = true,
             _ => usage(),
@@ -169,6 +209,10 @@ fn parse_args() -> Config {
     if cfg.every.is_some() && cfg.audio != AudioMode::Off {
         log!("audio disabled automatically in time-lapse mode (video is re-stamped; real-time audio cannot be mixed in)");
         cfg.audio = AudioMode::Off;
+    }
+    if cfg.adaptive && cfg.every.is_some() {
+        log!("--adaptive overrides --every (fixed time-lapse ignored)");
+        cfg.every = None;
     }
     #[cfg(not(feature = "fdk-aac"))]
     if cfg.audio == AudioMode::Aac {
@@ -260,6 +304,30 @@ fn main() -> Result<()> {
     // backlog) into a signed hash chain; optionally anchor heads to GitHub.
     chain::start_worker(cfg.out_dir.clone(), cfg.anchor_repo.clone())?;
 
+    // Adaptive context: event gate shared by capture (motion) and audio (sound),
+    // plus out-of-band notification sinks.
+    let adaptive_shared = if cfg.adaptive {
+        let gate = events::EventGate::new();
+        let mut sinks = Vec::new();
+        if let Some(wh) = &cfg.notify_webhook {
+            sinks.push(notify::Sink::Webhook(wh.clone()));
+        }
+        if cfg.anchor_repo.is_some() {
+            sinks.push(notify::Sink::Issue {
+                repo: cfg.anchor_repo.clone().unwrap(),
+            });
+        }
+        let notifier = (!sinks.is_empty()).then(|| {
+            notify::Notifier::start(sinks, std::time::Duration::from_secs(60))
+        });
+        Some(std::sync::Arc::new(capture::AdaptiveShared {
+            gate,
+            sink: events::EventSink { out_dir: cfg.out_dir.clone(), notifier },
+        }))
+    } else {
+        None
+    };
+
     ctrlc::set_handler(|| {
         log!("stop requested (Ctrl-C); finalizing current segment...");
         RUNNING.store(false, Ordering::Relaxed);
@@ -306,11 +374,12 @@ fn main() -> Result<()> {
         .spawn({
             let cfg = cfg.clone();
             let cam_index = cam_index.clone();
+            let adaptive_shared = adaptive_shared.clone();
             move || {
                 let r = if cfg.test_source {
-                    capture::run_test_source(&cfg, vtx)
+                    capture::run_test_source(&cfg, vtx, adaptive_shared)
                 } else {
-                    capture::run(&cfg, cam_index.expect("camera index"), vtx)
+                    capture::run(&cfg, cam_index.expect("camera index"), vtx, adaptive_shared)
                 };
                 if let Err(e) = r {
                     log!("capture thread ended: {e:#}");
@@ -326,8 +395,9 @@ fn main() -> Result<()> {
             .name("audio".into())
             .spawn({
                 let cfg = cfg.clone();
+                let adaptive_shared = adaptive_shared.clone();
                 move || {
-                    if let Err(e) = audio::run(&cfg, atx) {
+                    if let Err(e) = audio::run(&cfg, atx, adaptive_shared) {
                         log!("audio thread ended: {e:#}");
                     }
                 }

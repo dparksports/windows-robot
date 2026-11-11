@@ -1,0 +1,6 @@
+C:\Users\nov8\windows-robot\target-v04\release\deps\curve25519_dalek_derive-ca7c1bedc878690c.d: C:\Users\nov8\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\curve25519-dalek-derive-0.1.1\src\lib.rs C:\Users\nov8\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\curve25519-dalek-derive-0.1.1\src\../README.md
+
+C:\Users\nov8\windows-robot\target-v04\release\deps\curve25519_dalek_derive-ca7c1bedc878690c.dll: C:\Users\nov8\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\curve25519-dalek-derive-0.1.1\src\lib.rs C:\Users\nov8\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\curve25519-dalek-derive-0.1.1\src\../README.md
+
+C:\Users\nov8\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\curve25519-dalek-derive-0.1.1\src\lib.rs:
+C:\Users\nov8\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\curve25519-dalek-derive-0.1.1\src\../README.md:

@@ -1,12 +1,15 @@
+use crate::capture::AdaptiveShared;
+use crate::events::{EventKind, SoundDetector};
 use crate::{log, Config, RUNNING};
 use anyhow::{Context, Result};
 use std::collections::VecDeque;
 use std::sync::atomic::Ordering;
+use std::sync::Arc;
 use std::time::Instant;
 use wasapi::{DeviceEnumerator, Direction, SampleType, StreamMode, WaveFormat};
 
 /// Capture in f32 and emit chunks of 2048 interleaved i16 samples
-/// (102024 stereo frames = exactly one AAC-LC frame when the fdk-aac feature is on).
+/// (1024 stereo frames = exactly one AAC-LC frame when the fdk-aac feature is on).
 /// 2048 samples * 2 ch * 4 bytes(f32) = 16384 bytes per chunk.
 const CHUNK_BYTES: usize = 16_384;
 
@@ -21,9 +24,16 @@ pub fn probe_default_mic() -> Result<String> {
 
 /// Microphone capture loop, adapted from the `wasapi` crate's own record example:
 /// event-driven shared mode with autoconvert into 48 kHz stereo f32.
-/// Returns an error (recorded as a log line) if there is no microphone —
-/// audio is optional and the writer carries on video-only.
-pub fn run(_cfg: &Config, tx: crossbeam_channel::Sender<(u64, Vec<i16>)>) -> Result<()> {
+///
+/// With `shared` (adaptive mode): chunks are only forwarded while the gate is
+/// active (motion or sound within post-roll); a pre-roll ring is flushed on
+/// transition. Returns an error (logged) if there is no microphone — audio is
+/// optional.
+pub fn run(
+    cfg: &Config,
+    tx: crossbeam_channel::Sender<(u64, Vec<i16>)>,
+    shared: Option<Arc<AdaptiveShared>>,
+) -> Result<()> {
     let _ = wasapi::initialize_mta();
     let start = Instant::now();
 
@@ -56,6 +66,15 @@ pub fn run(_cfg: &Config, tx: crossbeam_channel::Sender<(u64, Vec<i16>)>) -> Res
     let mut byte_buf: Vec<u8> = Vec::with_capacity(CHUNK_BYTES);
     let mut chunks = 0u64;
 
+    let mut det = shared.as_ref().map(|_| SoundDetector::new());
+    let mut ring: VecDeque<(u64, Vec<i16>)> = VecDeque::new();
+    let mut was_active = false;
+    if shared.is_some() {
+        if cfg.audio == crate::AudioMode::Wav {
+            log!("adaptive + wav: sidecar will contain event-window audio only (no timestamps in WAV); prefer the AAC build for gap-accurate audio");
+        }
+    }
+
     loop {
         if !RUNNING.load(Ordering::Relaxed) {
             break;
@@ -66,7 +85,6 @@ pub fn run(_cfg: &Config, tx: crossbeam_channel::Sender<(u64, Vec<i16>)>) -> Res
         while queue.len() >= CHUNK_BYTES {
             byte_buf.clear();
             byte_buf.extend(queue.drain(..CHUNK_BYTES));
-            // interleaved f32 -> interleaved i16
             let samples: Vec<i16> = byte_buf
                 .chunks_exact(4)
                 .map(|p| {
@@ -75,11 +93,43 @@ pub fn run(_cfg: &Config, tx: crossbeam_channel::Sender<(u64, Vec<i16>)>) -> Res
                 })
                 .collect();
             let wall_ms = start.elapsed().as_millis() as u64;
-            // If the writer is behind, drop this chunk rather than stall capture.
-            if tx.try_send((wall_ms, samples)).is_err() {
-                log!("writer behind; dropped an audio chunk");
-            }
             chunks += 1;
+
+            if let (Some(s), Some(d)) = (&shared, det.as_mut()) {
+                let headroom = d.process(&samples);
+                if headroom > cfg.sound_sens {
+                    s.gate.trigger(EventKind::Sound, wall_ms);
+                    if !was_active {
+                        // sound event: no frame in hand here; the capture thread
+                        // carries frames. Notify with metadata only.
+                        s.sink.fire(EventKind::Sound, wall_ms, None);
+                    }
+                }
+                let active = s.gate.active(wall_ms, (cfg.post_roll * 1000.0) as u64);
+                if active && !was_active {
+                    for (t, r) in ring.drain(..) {
+                        let _ = tx.try_send((t, r));
+                    }
+                }
+                was_active = active;
+                if active {
+                    let _ = tx.try_send((wall_ms, samples));
+                } else {
+                    ring.push_back((wall_ms, samples));
+                    // bound the ring to ~2x pre-roll (samples: ~42ms per chunk)
+                    let max_items = (((cfg.pre_roll * 1000.0) as u64).max(2000) / 43) * 2;
+                    while ring.len() as u64 > max_items {
+                        ring.pop_front();
+                    }
+                }
+                if chunks == 1 {
+                    log!("first audio chunk captured (adaptive)");
+                }
+                continue;
+            }
+
+            // continuous mode
+            let _ = tx.try_send((wall_ms, samples));
             if chunks == 1 {
                 log!("first audio chunk captured");
             }

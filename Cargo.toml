@@ -1,8 +1,8 @@
 [package]
 name = "timelapser"
-version = "0.3.2"
+version = "0.4.0"
 edition = "2021"
-description = "Time-lapse / continuous camera + audio recorder with hourly segmented MP4s and burned-in timestamps"
+description = "Adaptive camera + audio recorder with hourly segmented MP4s, burned-in timestamps, tamper-evident chain and event notifications"
 license = "MIT"
 
 [dependencies]
@@ -27,6 +27,8 @@ serde_json = "1"
 hex = "0.4"
 base64 = "0.22"
 getrandom = "0.3"
+# event notifications (v0.4.0): webhook sink
+ureq = { version = "2", features = ["tls"] }
 
 [features]
 default = ["fdk-aac"]
