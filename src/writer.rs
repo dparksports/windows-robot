@@ -197,7 +197,7 @@ pub fn run(
                                             .as_ref()
                                             .unwrap()
                                             .encode(&chunk, &mut out)
-                                            .context("aac encode failed")?;
+                                            .map_err(|e| anyhow::anyhow!("aac encode failed: {e:?}"))?;
                                         if info.output_size == 0 {
                                             continue;
                                         }
@@ -209,7 +209,7 @@ pub fn run(
                                                 language: "und".into(),
                                                 media_conf: MediaConfig::AacConfig(AacConfig {
                                                     bitrate: 128_000,
-                                                    profile: mp4::AudioObjectType::AacLow,
+                                                    profile: mp4::AudioObjectType::AacLowComplexity,
                                                     freq_index: SampleFreqIndex::Freq48000,
                                                     chan_conf: ChannelConfig::Stereo,
                                                 }),
@@ -400,7 +400,7 @@ fn new_aac_encoder() -> Result<fdk_aac::enc::Encoder> {
         channels: fe::ChannelMode::Stereo,
         audio_object_type: fe::AudioObjectType::Mpeg4LowComplexity,
     })
-    .context("creating fdk-aac encoder")
+    .map_err(|e| anyhow::anyhow!("creating fdk-aac encoder: {e:?}"))
 }
 
 /// Split an Annex-B H.264 packet (00 00 01 / 00 00 00 01 start codes) into
