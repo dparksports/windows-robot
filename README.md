@@ -82,6 +82,13 @@ cargo build --release
 Feature `fdk-aac` (default) embeds AAC audio in the MP4. Building without it
 (`--no-default-features`) falls back to `--audio wav` sidecar files.
 
+Note for local `windows-gnu` builds with MinGW gcc ≥ 16: `fdk-aac-sys` 0.5.0's
+`common_fix.h` defines duplicate `SHORT`/`FIXP_SGL` `fMax`/`fMin` overloads
+(only reached on LLP64 non-MSVC), which gcc 16 rejects as a redefinition. The
+vendored header at `~/.cargo/registry/src/*/fdk-aac-sys-0.5.0/aac/libFDK/include/common_fix.h`
+must have those two overloads removed (a cache wipe undoes this). MSVC builds,
+including CI, are unaffected.
+
 ## Architecture
 
 ```
