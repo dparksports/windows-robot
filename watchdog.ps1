@@ -14,7 +14,7 @@ while ((Get-Date) -lt $stopRelaunchAfter) {
         $ts = Get-Date -Format 'yyyy-MM-dd HH:mm:ss'
         Add-Content "$wd\watchdog.log" "[$ts] timelapser not running; relaunch #$relaunch"
         Start-Process -FilePath $exe `
-            -ArgumentList '--out', "$wd\recordings", '--until', '06:35', '--anchor-repo', 'dparksports/windows-robot' `
+            -ArgumentList '--out', "$wd\recordings", '--until', '06:35', '--anchor-repo', 'dparksports/windows-robot', '--adaptive' `
             -WorkingDirectory $wd `
             -RedirectStandardError "$wd\run_overnight_$relaunch.log" `
             -WindowStyle Hidden

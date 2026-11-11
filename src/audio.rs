@@ -97,13 +97,22 @@ pub fn run(
 
             if let (Some(s), Some(d)) = (&shared, det.as_mut()) {
                 let headroom = d.process(&samples);
-                if headroom > cfg.sound_sens {
+                let loud = d.loud(headroom, cfg.sound_sens);
+                if loud {
                     s.gate.trigger(EventKind::Sound, wall_ms);
                     if !was_active {
                         // sound event: no frame in hand here; the capture thread
                         // carries frames. Notify with metadata only.
                         s.sink.fire(EventKind::Sound, wall_ms, None);
                     }
+                }
+                // telemetry every ~30 s (700 chunks): headroom vs threshold
+                if chunks % 700 == 0 {
+                    log!(
+                        "adaptive: sound headroom {headroom:.1} dB (trigger > {:.1}), gate active: {}",
+                        cfg.sound_sens,
+                        s.gate.active(wall_ms, (cfg.post_roll * 1000.0) as u64)
+                    );
                 }
                 let active = s.gate.active(wall_ms, (cfg.post_roll * 1000.0) as u64);
                 if active && !was_active {

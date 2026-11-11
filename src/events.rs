@@ -134,11 +134,13 @@ impl MotionDetector {
 /// Chunk RMS level vs an adaptive noise floor; returns headroom in dB.
 pub struct SoundDetector {
     floor_db: f32,
+    consec_loud: u32,
+    last_headroom: f32,
 }
 
 impl SoundDetector {
     pub fn new() -> Self {
-        Self { floor_db: -55.0 }
+        Self { floor_db: -55.0, consec_loud: 0, last_headroom: f32::NEG_INFINITY }
     }
 
     pub fn process(&mut self, samples: &[i16]) -> f32 {
@@ -148,11 +150,30 @@ impl SoundDetector {
         let sum: f32 = samples.iter().map(|&s| (s as f32 / 32768.0).powi(2)).sum();
         let rms = (sum / samples.len() as f32).sqrt();
         let db = if rms <= 1e-6 { -96.0 } else { 20.0 * rms.log10() };
-        // adapt the floor toward quiet observations; loud ones don't lift it
-        if db < self.floor_db + 3.0 {
-            self.floor_db = self.floor_db * 0.99 + db * 0.01;
+        // The floor must track ambient noise in BOTH directions, or a room
+        // louder than the -55 dBFS init holds the gate open forever. Adapt
+        // fast toward quiet, slowly toward loud: sustained noise becomes the
+        // new ambient within minutes, spikes still trigger.
+        let alpha = if db < self.floor_db + 3.0 { 0.01 } else { 0.0005 };
+        self.floor_db += (db - self.floor_db) * alpha;
+        self.last_headroom = db - self.floor_db;
+        self.last_headroom
+    }
+
+    /// Debounced trigger decision: requires ~3 consecutive over-threshold
+    /// chunks (~130 ms of sustained loud) so single noise bursts don't hold
+    /// the gate open.
+    pub fn loud(&mut self, headroom: f32, sens: f32) -> bool {
+        if headroom > sens {
+            self.consec_loud = (self.consec_loud + 1).min(10);
+        } else {
+            self.consec_loud = 0;
         }
-        db - self.floor_db
+        self.consec_loud >= 3
+    }
+
+    pub fn headroom(&self) -> f32 {
+        self.last_headroom
     }
 }
 
@@ -258,5 +279,25 @@ mod tests {
         let loud: Vec<i16> = vec![20000; 2048]; // ~-4 dBFS
         assert!(d.process(&loud) > 12.0);
         assert!(d.process(&quiet) < 6.0);
+    }
+
+    #[test]
+    fn sound_detector_floor_converges_to_sustained_noise() {
+        // regression: a room louder than the -55 dBFS init used to hold the
+        // gate active forever (the floor only adapted downward)
+        let mut d = SoundDetector::new();
+        let ambient: Vec<i16> = vec![600; 2048]; // ~-35 dBFS sustained
+        let mut headroom = 0.0;
+        for _ in 0..20_000 {
+            // ~15 min of 43 ms chunks
+            headroom = d.process(&ambient);
+        }
+        assert!(
+            headroom < 12.0,
+            "floor must converge to sustained ambient, got headroom {headroom}"
+        );
+        // a genuinely loud burst still triggers
+        let burst: Vec<i16> = vec![20000; 2048];
+        assert!(d.process(&burst) > 12.0);
     }
 }
