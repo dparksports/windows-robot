@@ -1,0 +1,29 @@
+[package]
+name = "timelapser"
+version = "0.1.0"
+edition = "2021"
+description = "Time-lapse / continuous camera + audio recorder with hourly segmented MP4s and burned-in timestamps"
+license = "MIT"
+
+[dependencies]
+nokhwa = { version = "0.10", features = ["input-native"] } # Media Foundation camera backend (pure Rust, windows-rs)
+image = "0.25"
+imageproc = "0.25"
+ab_glyph = "0.2"
+openh264 = "0.9"          # Cisco OpenH264, C compiled from source via cc
+wasapi = "0.27"           # microphone capture (pure Rust, windows-rs)
+mp4 = "0.14"              # ISO-BMFF muxer (write_start/add_track/write_sample/write_end)
+bytes = "1"
+chrono = { version = "0.4", features = ["clock"] }
+anyhow = "1"
+crossbeam-channel = "0.5"
+ctrlc = "3"
+fdk-aac = { version = "0.8", optional = true }
+
+[features]
+default = ["fdk-aac"]
+fdk-aac = ["dep:fdk-aac"]
+
+[profile.release]
+lto = "thin"
+opt-level = 3

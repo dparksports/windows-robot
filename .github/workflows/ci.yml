@@ -1,0 +1,75 @@
+name: ci
+
+on:
+  push:
+    branches: ["**"]
+    tags: ["v*"]
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build
+        run: cargo build --release --locked
+      - name: Unit tests
+        run: cargo test --release --locked
+      - name: Smoke test (synthetic source, 3 rotations of 4s + mp4 parse-back)
+        shell: bash
+        run: |
+          mkdir -p smoke
+          ./target/release/timelapser.exe --test-source --audio off --seg-secs 4 --out smoke --until "$(date -d '+15 seconds' +%H:%M:%S)" 2>&1 | tail -20
+          ls -la smoke
+          python - <<'EOF'
+          import struct, glob, sys
+          files = sorted(glob.glob("smoke/*.mp4"))
+          assert len(files) >= 3, f"expected >=3 segments, got {len(files)}"
+          for f in files:
+              with open(f, "rb") as fh:
+                  data = fh.read()
+              assert data[4:8] == b"ftyp", f"{f}: not an mp4"
+              assert b"moov" in data[-4096:], f"{f}: no moov atom (unfinalized?)"
+              assert b"avc1" in data, f"{f}: no avc track"
+          print("smoke OK:", len(files), "segments")
+          EOF
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: timelapser-windows
+          path: target/release/timelapser.exe
+
+  release:
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: windows-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build release binary
+        run: cargo build --release --locked
+      - name: Package
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          Copy-Item target/release/timelapser.exe dist/
+          Copy-Item README.md dist/
+          Compress-Archive -Path dist/* -DestinationPath dist/timelapser-${{ github.ref_name }}-windows-x86_64.zip
+      - name: Create GitHub release (skip if it already exists, e.g. made locally)
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if (-not (gh release view ${{ github.ref_name }})) {
+            gh release create ${{ github.ref_name }} --title ${{ github.ref_name }} --generate-notes dist/timelapser-${{ github.ref_name }}-windows-x86_64.zip
+          } else {
+            gh release upload ${{ github.ref_name }} dist/timelapser-${{ github.ref_name }}-windows-x86_64.zip --clobber
+          }
