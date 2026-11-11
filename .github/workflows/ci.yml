@@ -46,19 +46,24 @@ jobs:
               assert b"avc1" in data, f"{f}: no avc track"
           print("smoke OK:", len(files), "segments")
           EOF
-      - name: Crash-recovery test (kill -9 mid-segment, restart, expect recovery)
+      - name: Crash-recovery test (force-kill mid-segment, restart, expect recovery)
         shell: bash
         run: |
           mkdir -p crashdir
           ./target/release/timelapser.exe --test-source --audio off --seg-secs 60 --out crashdir --until "$(date -d '+40 seconds' +%H:%M:%S)" &
           APP=$!
           sleep 9
-          kill -9 $APP || taskkill //F //PID $APP || true
+          # git-bash kill -9 does NOT reliably kill a native Windows exe - use taskkill.
+          taskkill //F //IM timelapser.exe //T || kill -9 $APP || true
           wait $APP 2>/dev/null || true
+          sleep 1
           ls -la crashdir
           test -f crashdir/*.journal || { echo "FAIL: no journal after kill"; exit 1; }
           ./target/release/timelapser.exe --test-source --audio off --seg-secs 4 --out crashdir --until "$(date -d '+6 seconds' +%H:%M:%S)" 2>&1 | tee rerun.log | tail -5
           grep -q "recovered" rerun.log || { echo "FAIL: no recovery on restart"; exit 1; }
+          # make sure nothing is still writing before chain verification
+          taskkill //F //IM timelapser.exe //T 2>/dev/null || true
+          sleep 1
           ls crashdir/*.journal 2>/dev/null && { echo "FAIL: journal survived recovery"; exit 1; } || true
           python - <<'EOF'
           import glob
