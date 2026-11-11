@@ -18,6 +18,14 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Build
         run: cargo build --release --locked
+      - name: Bundle VC runtime DLLs (app-local, so the exe runs without the redist)
+        shell: pwsh
+        run: |
+          "$env:SystemRoot\System32\VCRUNTIME140.dll",
+          "$env:SystemRoot\System32\MSVCP140.dll",
+          "$env:SystemRoot\System32\VCRUNTIME140_1.dll" |
+            Where-Object { Test-Path $_ } |
+            ForEach-Object { Copy-Item $_ target/release/ }
       - name: Unit tests
         run: cargo test --release --locked
       - name: Smoke test (synthetic source, 3 rotations of 4s + mp4 parse-back)
@@ -37,6 +45,31 @@ jobs:
               assert b"moov" in data[-4096:], f"{f}: no moov atom (unfinalized?)"
               assert b"avc1" in data, f"{f}: no avc track"
           print("smoke OK:", len(files), "segments")
+          EOF
+      - name: Crash-recovery test (kill -9 mid-segment, restart, expect recovery)
+        shell: bash
+        run: |
+          mkdir -p crashdir
+          ./target/release/timelapser.exe --test-source --audio off --seg-secs 60 --out crashdir --until "$(date -d '+40 seconds' +%H:%M:%S)" &
+          APP=$!
+          sleep 9
+          kill -9 $APP || taskkill //F //PID $APP || true
+          wait $APP 2>/dev/null || true
+          ls -la crashdir
+          test -f crashdir/*.journal || { echo "FAIL: no journal after kill"; exit 1; }
+          ./target/release/timelapser.exe --test-source --audio off --seg-secs 4 --out crashdir --until "$(date -d '+6 seconds' +%H:%M:%S)" 2>&1 | tee rerun.log | tail -5
+          grep -q "recovered" rerun.log || { echo "FAIL: no recovery on restart"; exit 1; }
+          ls crashdir/*.journal 2>/dev/null && { echo "FAIL: journal survived recovery"; exit 1; } || true
+          python - <<'EOF'
+          import glob
+          files = sorted(glob.glob("crashdir/*.mp4"))
+          assert len(files) >= 2, f"expected >=2 mp4s, got {len(files)}"
+          for f in files:
+              with open(f, "rb") as fh:
+                  data = fh.read()
+              assert data[4:8] == b"ftyp", f"{f}: not mp4"
+              assert b"moov" in data[-4096:], f"{f}: no moov (unfinalized?)"
+          print("crash-recovery OK:", len(files), "playable mp4s")
           EOF
       - name: Upload artifact
         uses: actions/upload-artifact@v4
@@ -62,6 +95,11 @@ jobs:
           New-Item -ItemType Directory -Force -Path dist | Out-Null
           Copy-Item target/release/timelapser.exe dist/
           Copy-Item README.md dist/
+          "$env:SystemRoot\System32\VCRUNTIME140.dll",
+          "$env:SystemRoot\System32\MSVCP140.dll",
+          "$env:SystemRoot\System32\VCRUNTIME140_1.dll" |
+            Where-Object { Test-Path $_ } |
+            ForEach-Object { Copy-Item $_ dist/ }
           Compress-Archive -Path dist/* -DestinationPath dist/timelapser-${{ github.ref_name }}-windows-x86_64.zip
       - name: Create GitHub release (skip if it already exists, e.g. made locally)
         shell: pwsh

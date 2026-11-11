@@ -23,8 +23,12 @@ Notes:
 - Time-lapse mode disables audio automatically (video frames are re-stamped to
   `--play-fps`; real-time audio cannot be time-aligned without resampling).
 - If no microphone exists, recording continues video-only.
-- A crash mid-hour loses that hour's file (the MP4 `moov` atom is written at
-  finalization). Ctrl-C / `--until` always finalize cleanly.
+- **Crash safety (v0.2.0)**: every track config and sample (offset, size,
+  timing, sync flag) is journaled to `<segment>.journal` and fsynced every ~2 s.
+  A crash or power cut loses only the last ~2 s of index; on the next start the
+  interrupted segment is automatically re-muxed in place into a finalized,
+  playable MP4 and the journal removed. Ctrl-C / `--until` finalize cleanly as
+  before. (Windows WAV sidecars get their headers patched periodically too.)
 
 ## Building
 

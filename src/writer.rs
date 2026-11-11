@@ -5,9 +5,10 @@ use chrono::Local;
 use mp4::{AvcConfig, FourCC, MediaConfig, Mp4Config, Mp4Sample, Mp4Writer, TrackConfig, TrackType};
 #[cfg(feature = "fdk-aac")]
 use mp4::{AacConfig, ChannelConfig, SampleFreqIndex};
-use std::io::{Seek, SeekFrom, Write};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 
 const VIDEO_TIMESCALE: u64 = 90_000;
 const AUDIO_TIMESCALE: u64 = 48_000;
@@ -63,8 +64,13 @@ pub fn run(
         log!("segment start: {}", path.display());
         let file =
             std::fs::File::create(&path).with_context(|| format!("creating {}", path.display()))?;
+        // Clone for periodic fsync (the muxer takes ownership of the file below).
+        let sync_handle = file.try_clone().context("cloning segment file handle")?;
+        // Shared write-position counter: lets the journal record each sample's
+        // byte offset even though the Mp4Writer owns the file.
+        let wpos = Arc::new(AtomicU64::new(0));
         let mut mux = Mp4Writer::write_start(
-            file,
+            CountingFile::new(file, wpos.clone()),
             &Mp4Config {
                 major_brand: FourCC::from(*b"isom"),
                 minor_version: 512,
@@ -78,6 +84,9 @@ pub fn run(
             },
         )
         .context("starting mp4 writer")?;
+        // Crash journal: append-only record of track configs + sample table entries.
+        // Present on disk = this segment was interrupted; deleted on clean finalize.
+        let mut journal = Journal::create(&path)?;
 
         let mut enc: Option<openh264::encoder::Encoder> = None; // created on first frame (dims known)
         #[cfg(feature = "fdk-aac")]
@@ -116,6 +125,7 @@ pub fn run(
 
         let mut rotate = false;
         let mut stop_all = false;
+        let mut tick: u32 = 0;
 
         loop {
             crossbeam_channel::select! {
@@ -157,6 +167,9 @@ pub fn run(
                                 }),
                             })
                             .context("adding video track")?;
+                            journal
+                                .track(st.next_track_id, 0, VIDEO_TIMESCALE as u32, img.width() as u16, img.height() as u16, &sps, &pps)
+                                .context("journaling video track")?;
                             st.v_track = Some(st.next_track_id);
                         }
 
@@ -167,7 +180,7 @@ pub fn run(
                                 let delta_ms = wall_ms.saturating_sub(prev.wall_ms).clamp(5, 2000);
                                 (delta_ms * VIDEO_TIMESCALE / 1000) as u32
                             };
-                            write_video(&mut mux, &mut st, prev, dur)?;
+                            write_video(&mut mux, &mut st, &mut journal, &wpos, prev, dur)?;
                         }
                         pending = Some(PendingV { wall_ms, bytes: sample, is_sync });
                     }
@@ -215,17 +228,27 @@ pub fn run(
                                                 }),
                                             })
                                             .context("adding audio track")?;
+                                            journal
+                                                .track(st.next_track_id, 1, AUDIO_TIMESCALE as u32, 0, 0, &[], &[])
+                                                .context("journaling audio track")?;
                                             st.a_track = Some(st.next_track_id);
                                         }
+                                        let track = st.a_track.unwrap();
+                                        let start = st.a_sample_i * AAC_SAMPLES_PER_FRAME as u64;
+                                        let len = info.output_size as u64;
+                                        let off = wpos.load(Ordering::Relaxed);
                                         let sample = Mp4Sample {
-                                            start_time: st.a_sample_i * AAC_SAMPLES_PER_FRAME as u64,
+                                            start_time: start,
                                             duration: AAC_SAMPLES_PER_FRAME,
                                             rendering_offset: 0,
                                             is_sync: true,
                                             bytes: Bytes::copy_from_slice(&out[..info.output_size]),
                                         };
-                                        mux.write_sample(st.a_track.unwrap(), &sample)
+                                        mux.write_sample(track, &sample)
                                             .context("writing aac sample")?;
+                                        journal
+                                            .sample(track, start, AAC_SAMPLES_PER_FRAME, true, off, len)
+                                            .context("journaling aac sample")?;
                                         st.a_sample_i += 1;
                                         st.a_media += AAC_SAMPLES_PER_FRAME as u64;
                                         st.bytes_written += info.output_size as u64;
@@ -255,11 +278,22 @@ pub fn run(
 
             // ---- housekeeping: runs after EVERY event (frame / chunk / timeout),
             // because a 30 fps stream starves a timeout-only arm. ----
+            tick = tick.wrapping_add(1);
+            if tick % 10 == 0 {
+                // ~2 s durability cadence: fsync journal + segment, patch wav header.
+                if let Err(e) = journal.sync_data() {
+                    log!("journal fsync failed: {e:#}");
+                }
+                let _ = sync_handle.sync_data();
+                if let Some(w) = wav.as_mut() {
+                    let _ = w.patch_header();
+                }
+            }
             let drained = vrx.is_empty() && (a_done || arx.is_empty());
             match housekeeping(cfg, &st, v_done, a_done, drained) {
                 Action::Continue => {}
                 Action::Stop => {
-                    close_segment(&mut mux, &mut st, wav.as_mut(), pending.take(), tl_vdur)?;
+                    close_segment(&mut mux, &mut st, wav.as_mut(), pending.take(), tl_vdur, journal, &wpos, &sync_handle)?;
                     segments.push(path.clone());
                     log!(
                         "segment closed: {} ({} s video, {} s audio)",
@@ -271,7 +305,7 @@ pub fn run(
                     break;
                 }
                 Action::Rotate => {
-                    close_segment(&mut mux, &mut st, wav.as_mut(), pending.take(), tl_vdur)?;
+                    close_segment(&mut mux, &mut st, wav.as_mut(), pending.take(), tl_vdur, journal, &wpos, &sync_handle)?;
                     segments.push(path.clone());
                     log!(
                         "segment rotated: {} s media, {} MB",
@@ -315,51 +349,404 @@ fn housekeeping(cfg: &Config, st: &SegState, v_done: bool, a_done: bool, drained
 }
 
 fn close_segment(
-    mux: &mut Mp4Writer<std::fs::File>,
+    mux: &mut Mp4Writer<CountingFile>,
     st: &mut SegState,
     mut wav: Option<&mut WavSidecar>,
     pending: Option<PendingV>,
     tl_vdur: u32,
+    mut journal: Journal,
+    wpos: &Arc<AtomicU64>,
+    sync_handle: &std::fs::File,
 ) -> Result<()> {
-    flush_pending(mux, st, pending, tl_vdur)?;
+    flush_pending(mux, st, &mut journal, wpos, pending, tl_vdur)?;
     mux.write_end().context("finalizing mp4")?;
+    let _ = sync_handle.sync_data();
     if let Some(w) = wav.as_mut() {
         w.finish()?;
     }
+    // Delete the journal only after the moov is durably on disk: journal file
+    // present = segment was interrupted.
+    journal.finalize()?;
     Ok(())
 }
 
 fn flush_pending(
-    mux: &mut Mp4Writer<std::fs::File>,
+    mux: &mut Mp4Writer<CountingFile>,
     st: &mut SegState,
+    journal: &mut Journal,
+    wpos: &Arc<AtomicU64>,
     pending: Option<PendingV>,
     tl_vdur: u32,
 ) -> Result<()> {
     if let (Some(prev), Some(_tid)) = (pending, st.v_track) {
-        write_video(mux, st, prev, tl_vdur.max(1))?;
+        write_video(mux, st, journal, wpos, prev, tl_vdur.max(1))?;
     }
     Ok(())
 }
 
 fn write_video(
-    mux: &mut Mp4Writer<std::fs::File>,
+    mux: &mut Mp4Writer<CountingFile>,
     st: &mut SegState,
+    journal: &mut Journal,
+    wpos: &Arc<AtomicU64>,
     p: PendingV,
     dur: u32,
 ) -> Result<()> {
+    let track = st.v_track.expect("video track");
+    let start = st.v_pts;
+    let len = p.bytes.len() as u64;
+    let off = wpos.load(Ordering::Relaxed);
     let sample = Mp4Sample {
-        start_time: st.v_pts,
+        start_time: start,
         duration: dur,
         rendering_offset: 0,
         is_sync: p.is_sync,
         bytes: Bytes::from(p.bytes),
     };
-    mux.write_sample(st.v_track.expect("video track"), &sample)
-        .context("writing video sample")?;
+    mux.write_sample(track, &sample).context("writing video sample")?;
+    journal
+        .sample(track, start, dur, p.is_sync, off, len)
+        .context("journaling video sample")?;
     st.v_pts += dur as u64;
     st.v_media += dur as u64;
-    st.bytes_written += sample.bytes.len() as u64;
+    st.bytes_written += len;
     Ok(())
+}
+
+// ================================================================
+// Crash safety: counting writer, append-only journal, recovery.
+//
+// The mp4 crate writes the sample index (moov) only at write_end(), so an
+// interrupted segment is unplayable. We journal every track config and sample
+// (offset, size, timing, sync flag) to `<segment>.journal`, fsync both files
+// every ~2 s, and delete the journal only after a clean finalize. On startup,
+// any leftover journal triggers a re-mux of the segment's own bytes into a
+// fresh, finalized MP4.
+// ================================================================
+
+/// Wraps the segment file the Mp4Writer owns, tracking the absolute write
+/// position (shared via Arc so the journaling side can read it).
+struct CountingFile {
+    inner: std::fs::File,
+    pos: Arc<AtomicU64>,
+}
+
+impl CountingFile {
+    fn new(inner: std::fs::File, pos: Arc<AtomicU64>) -> Self {
+        Self { inner, pos }
+    }
+}
+
+impl Write for CountingFile {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let n = self.inner.write(buf)?;
+        self.pos.fetch_add(n as u64, Ordering::Relaxed);
+        Ok(n)
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+impl Seek for CountingFile {
+    fn seek(&mut self, pos: SeekFrom) -> std::io::Result<u64> {
+        let p = self.inner.seek(pos)?;
+        self.pos.store(p, Ordering::Relaxed);
+        Ok(p)
+    }
+}
+
+struct Journal {
+    file: std::io::BufWriter<std::fs::File>,
+    path: PathBuf,
+}
+
+impl Journal {
+    /// Create `<mp4>.journal` and durably write the magic header.
+    fn create(mp4_path: &Path) -> Result<Self> {
+        let mut s = mp4_path.as_os_str().to_os_string();
+        s.push(".journal");
+        let path = PathBuf::from(s);
+        let mut file = std::io::BufWriter::new(std::fs::File::create(&path)?);
+        file.write_all(b"TLJ1")?;
+        file.flush()?;
+        file.get_ref().sync_data()?;
+        Ok(Self { file, path })
+    }
+
+    /// kind: 0 = video (width/height/SPS/PPS), 1 = audio (config is constant).
+    fn track(
+        &mut self,
+        id: u32,
+        kind: u8,
+        timescale: u32,
+        w: u16,
+        h: u16,
+        sps: &[u8],
+        pps: &[u8],
+    ) -> std::io::Result<()> {
+        let mut r = Vec::with_capacity(16 + sps.len() + pps.len());
+        r.push(b'T');
+        r.extend_from_slice(&id.to_le_bytes());
+        r.push(kind);
+        r.extend_from_slice(&timescale.to_le_bytes());
+        r.extend_from_slice(&w.to_le_bytes());
+        r.extend_from_slice(&h.to_le_bytes());
+        r.extend_from_slice(&(sps.len() as u16).to_le_bytes());
+        r.extend_from_slice(sps);
+        r.extend_from_slice(&(pps.len() as u16).to_le_bytes());
+        r.extend_from_slice(pps);
+        self.file.write_all(&r)
+    }
+
+    fn sample(&mut self, id: u32, start: u64, dur: u32, sync: bool, off: u64, len: u64) -> std::io::Result<()> {
+        let mut r = Vec::with_capacity(38);
+        r.push(b'S');
+        r.extend_from_slice(&id.to_le_bytes());
+        r.extend_from_slice(&start.to_le_bytes());
+        r.extend_from_slice(&dur.to_le_bytes());
+        r.push(sync as u8);
+        r.extend_from_slice(&off.to_le_bytes());
+        r.extend_from_slice(&len.to_le_bytes());
+        self.file.write_all(&r)
+    }
+
+    fn sync_data(&mut self) -> Result<()> {
+        self.file.flush()?;
+        self.file.get_ref().sync_data()?;
+        Ok(())
+    }
+
+    /// Clean finalization: the segment's moov is durable, so the journal —
+    /// the "this segment was interrupted" marker — can go.
+    fn finalize(mut self) -> Result<()> {
+        self.sync_data()?;
+        std::fs::remove_file(&self.path).context("removing finalized journal")?;
+        Ok(())
+    }
+}
+
+struct JTrack {
+    id: u32,
+    kind: u8,
+    timescale: u32,
+    width: u16,
+    height: u16,
+    sps: Vec<u8>,
+    pps: Vec<u8>,
+}
+
+struct JSample {
+    track: u32,
+    start: u64,
+    dur: u32,
+    sync: bool,
+    off: u64,
+    len: u64,
+}
+
+fn le_u16(d: &[u8], p: usize) -> u16 {
+    u16::from_le_bytes(d[p..p + 2].try_into().unwrap())
+}
+fn le_u32(d: &[u8], p: usize) -> u32 {
+    u32::from_le_bytes(d[p..p + 4].try_into().unwrap())
+}
+fn le_u64(d: &[u8], p: usize) -> u64 {
+    u64::from_le_bytes(d[p..p + 8].try_into().unwrap())
+}
+
+/// Parse a journal; returns (tracks, samples). A torn final record (crash
+/// mid-append) is tolerated: everything before it is recovered.
+fn parse_journal(d: &[u8]) -> Result<(Vec<JTrack>, Vec<JSample>)> {
+    anyhow::ensure!(d.starts_with(b"TLJ1"), "bad journal magic");
+    let mut tracks = Vec::new();
+    let mut samples = Vec::new();
+    let fits = |end: usize| end <= d.len();
+    let mut p = 4usize;
+    while p < d.len() {
+        match d[p] {
+            b'T' => {
+                if !fits(p + 16) {
+                    break;
+                }
+                let sps_len = le_u16(d, p + 14) as usize;
+                if !fits(p + 16 + sps_len + 2) {
+                    break;
+                }
+                let pps_len = le_u16(d, p + 16 + sps_len) as usize;
+                if !fits(p + 16 + sps_len + 2 + pps_len) {
+                    break;
+                }
+                tracks.push(JTrack {
+                    id: le_u32(d, p + 1),
+                    kind: d[p + 5],
+                    timescale: le_u32(d, p + 6),
+                    width: le_u16(d, p + 10),
+                    height: le_u16(d, p + 12),
+                    sps: d[p + 16..p + 16 + sps_len].to_vec(),
+                    pps: d[p + 16 + sps_len + 2..p + 16 + sps_len + 2 + pps_len].to_vec(),
+                });
+                p += 16 + sps_len + 2 + pps_len;
+            }
+            b'S' => {
+                if !fits(p + 34) {
+                    break;
+                }
+                samples.push(JSample {
+                    track: le_u32(d, p + 1),
+                    start: le_u64(d, p + 5),
+                    dur: le_u32(d, p + 13),
+                    sync: d[p + 17] != 0,
+                    off: le_u64(d, p + 18),
+                    len: le_u64(d, p + 26),
+                });
+                p += 34;
+            }
+            other => anyhow::bail!("corrupt journal: unknown tag 0x{other:02x} at offset {p}"),
+        }
+    }
+    Ok((tracks, samples))
+}
+
+/// Scan `dir` for leftover journals and re-mux each interrupted segment in
+/// place. Called at startup, before any new recording starts.
+pub fn recover_interrupted(dir: &Path) -> Result<usize> {
+    let mut recovered = 0usize;
+    let entries: Vec<PathBuf> = std::fs::read_dir(dir)
+        .with_context(|| format!("scanning {} for interrupted segments", dir.display()))?
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("journal"))
+        .collect();
+    for jpath in entries {
+        // `tl_X.mp4.journal` -> `tl_X.mp4`
+        let mp4_path = jpath.with_extension("");
+        match recover_one(&jpath, &mp4_path) {
+            Ok(()) => {
+                recovered += 1;
+                log!("recovered interrupted segment {}", mp4_path.display());
+            }
+            Err(e) => {
+                log!("recovery of {} FAILED: {e:#} (journal kept)", mp4_path.display());
+                let _ = std::fs::remove_file(mp4_path.with_extension("rebuilding.mp4"));
+            }
+        }
+    }
+    Ok(recovered)
+}
+
+/// Re-mux the interrupted segment's own bytes into a finalized MP4.
+fn recover_one(jpath: &Path, mp4_path: &Path) -> Result<()> {
+    let data = std::fs::read(jpath)?;
+    let (tracks, samples) = parse_journal(&data)?;
+    anyhow::ensure!(!tracks.is_empty(), "journal has no track records");
+
+    let mut src = std::fs::File::open(mp4_path)
+        .with_context(|| format!("opening interrupted {}", mp4_path.display()))?;
+    let file_len = src.metadata().context("recovery: stat segment")?.len();
+    let tmp = mp4_path.with_extension("rebuilding.mp4");
+    let out = std::fs::File::create(&tmp)?;
+    let wpos = Arc::new(AtomicU64::new(0));
+    let mut mux = Mp4Writer::write_start(
+        CountingFile::new(out, wpos),
+        &mp4_config(),
+    )
+    .context("starting recovery muxer")?;
+
+    // Re-add tracks in ascending original id order so ids stay stable.
+    let mut tracks = tracks;
+    tracks.sort_by_key(|t| t.id);
+    for t in &tracks {
+        if t.kind == 1 {
+            #[cfg(not(feature = "fdk-aac"))]
+            {
+                log!("recovery: dropping audio track (built without fdk-aac)");
+                continue;
+            }
+            #[cfg(feature = "fdk-aac")]
+            mux.add_track(&TrackConfig {
+                track_type: TrackType::Audio,
+                timescale: t.timescale,
+                language: "und".into(),
+                media_conf: MediaConfig::AacConfig(AacConfig {
+                    bitrate: 128_000,
+                    profile: mp4::AudioObjectType::AacLowComplexity,
+                    freq_index: SampleFreqIndex::Freq48000,
+                    chan_conf: ChannelConfig::Stereo,
+                }),
+            })
+            .context("recovery: adding audio track")?;
+        } else {
+            mux.add_track(&TrackConfig {
+                track_type: TrackType::Video,
+                timescale: t.timescale,
+                language: "und".into(),
+                media_conf: MediaConfig::AvcConfig(AvcConfig {
+                    width: t.width,
+                    height: t.height,
+                    seq_param_set: t.sps.clone(),
+                    pic_param_set: t.pps.clone(),
+                }),
+            })
+            .context("recovery: adding video track")?;
+        }
+    }
+
+    let mut buf = Vec::new();
+    let mut recovered_samples = 0usize;
+    let mut skipped_tail = 0usize;
+    for s in &samples {
+        if !tracks.iter().any(|t| t.id == s.track) {
+            continue; // dropped track (e.g. audio on a no-fdk build)
+        }
+        // A hard kill can leave the journal marginally ahead of the file
+        // (torn tail): skip samples whose bytes are not fully on disk.
+        if s.off.saturating_add(s.len) > file_len {
+            skipped_tail += 1;
+            continue;
+        }
+        buf.resize(s.len as usize, 0);
+        src.seek(SeekFrom::Start(s.off)).context("recovery: seeking to sample")?;
+        src.read_exact(&mut buf).context("recovery: reading sample bytes")?;
+        mux.write_sample(
+            s.track,
+            &Mp4Sample {
+                start_time: s.start,
+                duration: s.dur,
+                rendering_offset: 0,
+                is_sync: s.sync,
+                bytes: Bytes::from(buf.clone()),
+            },
+        )
+        .context("recovery: writing sample")?;
+        recovered_samples += 1;
+    }
+    if skipped_tail > 0 {
+        log!("recovery: {skipped_tail} trailing sample(s) not yet on disk — skipped");
+    }
+    mux.write_end().context("recovery: finalizing")?;
+    drop(mux);
+    std::fs::rename(&tmp, mp4_path).context("recovery: replacing segment")?;
+    std::fs::remove_file(jpath).context("recovery: removing journal")?;
+    log!(
+        "recovery: {} samples re-muxed into {}",
+        recovered_samples,
+        mp4_path.display()
+    );
+    Ok(())
+}
+
+fn mp4_config() -> Mp4Config {
+    Mp4Config {
+        major_brand: FourCC::from(*b"isom"),
+        minor_version: 512,
+        compatible_brands: vec![
+            FourCC::from(*b"isom"),
+            FourCC::from(*b"iso2"),
+            FourCC::from(*b"avc1"),
+            FourCC::from(*b"mp41"),
+        ],
+        timescale: 1000,
+    }
 }
 
 fn even_dims(img: image::RgbImage) -> image::RgbImage {
@@ -492,6 +879,15 @@ impl WavSidecar {
         }
         self.file.write_all(&bytes)?;
         self.data_bytes += bytes.len() as u64;
+        Ok(())
+    }
+
+    /// Periodically rewrite the 44-byte header with current sizes so the wav is
+    /// playable even if the process dies before finish().
+    fn patch_header(&mut self) -> Result<()> {
+        self.file.seek(SeekFrom::Start(0))?;
+        self.file.write_all(&Self::header(self.data_bytes))?;
+        self.file.seek(SeekFrom::End(0))?;
         Ok(())
     }
 

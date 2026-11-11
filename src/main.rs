@@ -212,6 +212,13 @@ fn main() -> Result<()> {
     std::fs::create_dir_all(&cfg.out_dir)
         .with_context(|| format!("creating output dir {}", cfg.out_dir.display()))?;
 
+    // Crash recovery: any segment with a leftover journal gets re-muxed in place
+    // before a new recording starts.
+    let recovered = writer::recover_interrupted(&cfg.out_dir)?;
+    if recovered > 0 {
+        log!("startup: recovered {recovered} interrupted segment(s)");
+    }
+
     ctrlc::set_handler(|| {
         log!("stop requested (Ctrl-C); finalizing current segment...");
         RUNNING.store(false, Ordering::Relaxed);
