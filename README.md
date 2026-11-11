@@ -29,6 +29,17 @@ Notes:
   interrupted segment is automatically re-muxed in place into a finalized,
   playable MP4 and the journal removed. Ctrl-C / `--until` finalize cleanly as
   before. (Windows WAV sidecars get their headers patched periodically too.)
+- **Tamper evidence (v0.3.0)**: each finalized segment is bound into a signed
+  hash chain (`chain.tlr`): `head_n = SHA-256(prev_head | record)` with
+  SHA-256 of every file, signed Ed25519. With `--anchor-repo owner/name` each
+  record is also committed to a GitHub repo as an externally-timestamped
+  anchor. `timelapser verify <dir>` re-checks linkage, signatures and file
+  hashes (exit 1 on any tamper, plus a coverage-gap report). Delete old footage
+  via `timelapser retire <dir> <file...>` so retirements are provable
+  owner-actions instead of "missing files". Limitation: the signing key lives
+  on this machine (`.tl-signing-key`) — an admin can tamper + re-chain while
+  they hold the box; the GitHub anchors still prove which heads existed at
+  which times. For stronger roots use TPM-held or remote signing keys.
 
 ## Building
 

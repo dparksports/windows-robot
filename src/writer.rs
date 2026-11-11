@@ -294,6 +294,11 @@ pub fn run(
                 Action::Continue => {}
                 Action::Stop => {
                     close_segment(&mut mux, &mut st, wav.as_mut(), pending.take(), tl_vdur, journal, &wpos, &sync_handle)?;
+                    crate::chain::record_segment(
+                        &path,
+                        (cfg.audio == AudioMode::Wav).then(|| path.with_extension("wav")),
+                        &seg_start.to_rfc3339(),
+                    );
                     segments.push(path.clone());
                     log!(
                         "segment closed: {} ({} s video, {} s audio)",
@@ -306,6 +311,11 @@ pub fn run(
                 }
                 Action::Rotate => {
                     close_segment(&mut mux, &mut st, wav.as_mut(), pending.take(), tl_vdur, journal, &wpos, &sync_handle)?;
+                    crate::chain::record_segment(
+                        &path,
+                        (cfg.audio == AudioMode::Wav).then(|| path.with_extension("wav")),
+                        &seg_start.to_rfc3339(),
+                    );
                     segments.push(path.clone());
                     log!(
                         "segment rotated: {} s media, {} MB",

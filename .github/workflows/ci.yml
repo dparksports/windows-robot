@@ -71,6 +71,18 @@ jobs:
               assert b"moov" in data[-4096:], f"{f}: no moov (unfinalized?)"
           print("crash-recovery OK:", len(files), "playable mp4s")
           EOF
+      - name: Evidence-chain test (verify clean, detect tamper)
+        shell: bash
+        run: |
+          # crashdir now has a chain from the run above
+          ./target/release/timelapser.exe verify crashdir || { echo "FAIL: clean chain did not verify"; exit 1; }
+          VICTIM=$(ls crashdir/*.mp4 | head -1)
+          printf 'x' | dd of="$VICTIM" bs=1 seek=100 conv=notrunc 2>/dev/null
+          if ./target/release/timelapser.exe verify crashdir; then
+            echo "FAIL: tampered file was not detected"; exit 1
+          else
+            echo "tamper detection OK"
+          fi
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:

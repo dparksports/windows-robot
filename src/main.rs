@@ -1,5 +1,6 @@
 mod audio;
 mod capture;
+mod chain;
 mod overlay;
 mod writer;
 
@@ -43,6 +44,8 @@ pub struct Config {
     pub wait_camera: bool,
     /// Rotate a segment early if its estimated on-disk size exceeds this.
     pub max_seg_bytes: u64,
+    /// Optional "owner/repo" to anchor chain heads to (GitHub commits).
+    pub anchor_repo: Option<String>,
 }
 
 impl Default for Config {
@@ -59,6 +62,7 @@ impl Default for Config {
             test_source: false,
             wait_camera: true,
             max_seg_bytes: 2_500_000_000,
+            anchor_repo: None,
         }
     }
 }
@@ -94,6 +98,8 @@ fn usage() -> ! {
         "timelapser — camera + audio recorder with hourly MP4 segments and burned-in timestamps
 
 USAGE: timelapser [OPTIONS]
+  verify <DIR>                    check the evidence chain (exit 1 on tamper)
+  retire <DIR> <FILE...> [--keep] bind files into the chain as retired, delete
   --camera <IDX|NAME-SUBSTRING>  pick camera (default: first found)
   --out <DIR>                     output directory (default: recordings)
   --every <SECONDS>               time-lapse: sample one frame every N s, restamp to --play-fps
@@ -104,6 +110,7 @@ USAGE: timelapser [OPTIONS]
   --audio <aac|wav|off>           audio mode (default aac; wav writes a sidecar .wav)
   --no-wait                       fail if no camera instead of polling for one
   --max-seg-bytes <N>             rotate segment early above this size (default 2.5 GB)
+  --anchor-repo <OWNER/REPO>      anchor chain heads to GitHub as commits
   --test-source                   synthetic frames, no camera (pipeline test)
   --list                          list cameras and exit
 "
@@ -148,6 +155,7 @@ fn parse_args() -> Config {
             }
             "--no-wait" => cfg.wait_camera = false,
             "--max-seg-bytes" => cfg.max_seg_bytes = next!("--max-seg-bytes").parse().unwrap_or_else(|_| usage()),
+            "--anchor-repo" => cfg.anchor_repo = Some(next!("--anchor-repo")),
             "--test-source" => cfg.test_source = true,
             "--list" => list = true,
             _ => usage(),
@@ -208,6 +216,35 @@ fn find_camera(want: &str) -> Option<nokhwa::utils::CameraIndex> {
 }
 
 fn main() -> Result<()> {
+    // ---- subcommands that don't record ----
+    let args: Vec<String> = std::env::args().collect();
+    if let Some(sub) = args.get(1).map(String::as_str) {
+        match sub {
+            "verify" => {
+                let dir = args.get(2).map(PathBuf::from).unwrap_or_else(|| PathBuf::from("recordings"));
+                let ok = chain::verify_cmd(&dir)?;
+                std::process::exit(if ok { 0 } else { 1 });
+            }
+            "retire" => {
+                // retire <dir> <file...> [--keep]
+                let dir = args.get(2).map(PathBuf::from).unwrap_or_else(|| PathBuf::from("recordings"));
+                let files: Vec<PathBuf> = args[3..]
+                    .iter()
+                    .filter(|a| !a.starts_with("--"))
+                    .map(PathBuf::from)
+                    .collect();
+                if files.is_empty() {
+                    eprintln!("usage: timelapser retire <dir> <file...> [--keep]");
+                    std::process::exit(2);
+                }
+                let keep = args.iter().any(|a| a == "--keep");
+                chain::retire_cmd(&dir, &files, keep)?;
+                std::process::exit(0);
+            }
+            _ => {}
+        }
+    }
+
     let cfg = parse_args();
     std::fs::create_dir_all(&cfg.out_dir)
         .with_context(|| format!("creating output dir {}", cfg.out_dir.display()))?;
@@ -218,6 +255,10 @@ fn main() -> Result<()> {
     if recovered > 0 {
         log!("startup: recovered {recovered} interrupted segment(s)");
     }
+
+    // Tamper-evident chain: bind every finalized segment (and the pre-existing
+    // backlog) into a signed hash chain; optionally anchor heads to GitHub.
+    chain::start_worker(cfg.out_dir.clone(), cfg.anchor_repo.clone())?;
 
     ctrlc::set_handler(|| {
         log!("stop requested (Ctrl-C); finalizing current segment...");
@@ -321,6 +362,8 @@ fn main() -> Result<()> {
     let result = writer_handle
         .join()
         .map_err(|_| anyhow::anyhow!("writer thread panicked"))?;
+    // Finalize any pending chain records/anchors before exit.
+    chain::flush();
     match &result {
         Ok(segs) if !segs.is_empty() => {
             log!("done: {} segment(s)", segs.len());
