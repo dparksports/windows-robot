@@ -4,3 +4,5 @@
 /dist
 *.out
 target-v03/
+target-v04/
+adtest*/
