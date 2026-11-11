@@ -1,6 +1,6 @@
 [package]
 name = "timelapser"
-version = "0.4.2"
+version = "0.4.3"
 edition = "2021"
 description = "Adaptive camera + audio recorder with hourly segmented MP4s, burned-in timestamps, tamper-evident chain and event notifications"
 license = "MIT"
