@@ -103,3 +103,9 @@ including CI, are unaffected.
 One master clock (`Instant` at session start): every sample's PTS derives from
 wall-clock capture time; video sample durations come from the real inter-frame
 delta (one frame of pipeline delay), so encoder hiccups never desync A/V.
+
+---
+
+Copyright © 2026 Dan Park.
+Released under the [Apache License 2.0](LICENSE).
+Made with ❤️ in California.
